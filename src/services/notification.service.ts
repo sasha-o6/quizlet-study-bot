@@ -2,6 +2,32 @@ import { CronJob } from 'cron';
 import { Bot, Context, InlineKeyboard } from 'grammy';
 import { prisma } from './prisma.service';
 
+type TBatchWord = { id: number; term: string; definition: string };
+type TBatchSet = { id: number; words: TBatchWord[] };
+
+/**
+ * Picks one random set that still has unlearned words and returns up to
+ * `batchSize` random unlearned words from it (fewer if the set has fewer).
+ * Keep in sync with backend/src/send-words.ts.
+ */
+function pickWordsFromRandomSet(sets: TBatchSet[], learnedWordIds: Set<number>, batchSize: number): TBatchWord[] {
+  const candidates = sets
+    .map((s) => s.words.filter((w) => !learnedWordIds.has(w.id)))
+    .filter((words) => words.length > 0);
+
+  if (candidates.length === 0) return [];
+
+  const words = [...candidates[Math.floor(Math.random() * candidates.length)]];
+
+  // Fisher–Yates shuffle, then take the first batchSize words
+  for (let i = words.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [words[i], words[j]] = [words[j], words[i]];
+  }
+
+  return words.slice(0, Math.max(0, batchSize));
+}
+
 export class NotificationService {
   private job: CronJob | null = null;
   private bot: Bot<Context> | null = null;
@@ -78,34 +104,15 @@ export class NotificationService {
     const learnedWordIds = new Set(reviews.filter((r: { isLearned: boolean }) => r.isLearned).map((r: { wordId: number }) => r.wordId));
 
     // Combine and deduplicate sets
-    const allUserSets = [...user.sets, ...user.savedSets];
-    const uniqueSetsMap = new Map();
-    allUserSets.forEach((s: { id: number }) => uniqueSetsMap.set(s.id, s));
-    const userSets = Array.from(uniqueSetsMap.values());
+    const allUserSets: TBatchSet[] = [...user.sets, ...user.savedSets];
+    const uniqueSetsMap = new Map<number, TBatchSet>();
+    allUserSets.forEach((s) => uniqueSetsMap.set(s.id, s));
 
-    // Flatten all words available for the user
-    // Now we also filter by !isLearned
-    const allWords = userSets
-      .flatMap((s: { words: { id: number; term: string; definition: string }[] }) => s.words)
-      .filter((w: { id: number }) => !learnedWordIds.has(w.id));
-
-    if (allWords.length === 0) return;
-
-    // Select random words
-    const batchSize = user.wordsPerBatch;
-    const selectedWords: { id: number; term: string; definition: string }[] = [];
-    const usedIndices = new Set<number>();
-
-    // Safety loop to prevent infinite loop if batchSize > total words
-    const limit = Math.min(batchSize, allWords.length);
-
-    while (selectedWords.length < limit) {
-      const idx = Math.floor(Math.random() * allWords.length);
-      if (!usedIndices.has(idx)) {
-        usedIndices.add(idx);
-        selectedWords.push(allWords[idx]);
-      }
-    }
+    const selectedWords = pickWordsFromRandomSet(
+      Array.from(uniqueSetsMap.values()),
+      learnedWordIds,
+      user.wordsPerBatch
+    );
 
     if (selectedWords.length === 0) return;
 

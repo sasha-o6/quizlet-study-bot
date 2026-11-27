@@ -2,6 +2,35 @@ import { prisma } from './prisma'
 
 const BOT_TOKEN = process.env.BOT_TOKEN || ''
 
+type TBatchWord = { id: number; term: string; definition: string }
+
+/**
+ * Picks one random set that still has unlearned words and returns up to
+ * `batchSize` random unlearned words from it (fewer if the set has fewer).
+ * Keep in sync with src/services/notification.service.ts.
+ */
+export function pickWordsFromRandomSet<TWord extends TBatchWord>(
+  sets: { id: number; words: TWord[] }[],
+  learnedWordIds: Set<number>,
+  batchSize: number
+): TWord[] {
+  const candidates = sets
+    .map((s) => s.words.filter((w) => !learnedWordIds.has(w.id)))
+    .filter((words) => words.length > 0)
+
+  if (candidates.length === 0) return []
+
+  const words = [...candidates[Math.floor(Math.random() * candidates.length)]]
+
+  // Fisher–Yates shuffle, then take the first batchSize words
+  for (let i = words.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[words[i], words[j]] = [words[j], words[i]]
+  }
+
+  return words.slice(0, Math.max(0, batchSize))
+}
+
 /**
  * Send a random word batch to a user via Telegram Bot API.
  * Lightweight version for the backend (no grammy dependency).
@@ -37,25 +66,11 @@ export async function sendWordBatch(dbUserId: number): Promise<void> {
   const uniqueSets = new Map<number, (typeof allSets)[0]>()
   allSets.forEach((s) => uniqueSets.set(s.id, s))
 
-  // Flatten words, exclude learned
-  const allWords = Array.from(uniqueSets.values())
-    .flatMap((s) => s.words)
-    .filter((w) => !learnedWordIds.has(w.id))
-
-  if (allWords.length === 0) return
-
-  // Select random words
-  const batchSize = Math.min(user.wordsPerBatch, allWords.length)
-  const usedIndices = new Set<number>()
-  const selected: typeof allWords = []
-
-  while (selected.length < batchSize) {
-    const idx = Math.floor(Math.random() * allWords.length)
-    if (!usedIndices.has(idx)) {
-      usedIndices.add(idx)
-      selected.push(allWords[idx])
-    }
-  }
+  const selected = pickWordsFromRandomSet(
+    Array.from(uniqueSets.values()),
+    learnedWordIds,
+    user.wordsPerBatch
+  )
 
   if (selected.length === 0) return
 
