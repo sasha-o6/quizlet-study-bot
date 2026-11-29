@@ -35,7 +35,9 @@ npx prisma migrate deploy
 - **Request path for the Mini App:** Telegram → Cloudflare tunnel (`cloudflared`) → nginx in `frontend` container → serves static UI at `/` and proxies `/api/*` to `backend:3000`. The frontend therefore always calls **relative** `/api/...` URLs; don't introduce an API base-URL env var.
 - **TMA auth** (`backend/src/telegram-auth.ts` + middleware in `backend/src/index.ts`): the frontend sends `WebApp.initData` in `X-Telegram-Init-Data`; backend validates HMAC-SHA256 against `BOT_TOKEN`. HMAC is only enforced when `NODE_ENV=production` (set in `backend/Dockerfile`). In non-production, a request with **no** init data is authenticated as the **first user in the DB** — this is the local-dev path. Users must exist already (created by the bot's `/start`); the API never creates users.
 - **Scraping:** all Quizlet fetches go through the BrightData Scraper API (`BRIGHTDATA_API_URL/KEY/ZONE`), not direct HTTP. HTML is parsed with cheerio (JSON-LD / page data). `POST /api/scrape` streams progress lines for folders (`hono/streaming`, `[RESULT] {...}` / `[ERROR] ...` markers that `frontend/src/app.tsx` parses).
-- **Notifications:** `src/services/notification.service.ts` runs a cron (every 7 min; every 1 min when `NODE_ENV=development`), checks each active user's `quietDays`, quiet hours/minutes in the user's `timezone` (ranges may wrap midnight), and `nextNotificationTime`, then sends a random batch of unlearned words.
+- **Notifications:** `src/services/notification.service.ts` runs a cron (every 7 min; every 1 min when `NODE_ENV=development`), checks each active user's `quietDays`, quiet hours/minutes in the user's `timezone` (ranges may wrap midnight), and `nextNotificationTime`, then sends a word batch.
+- **Batch selection** (`pickWordsFromRandomSet`, duplicated in `notification.service.ts` and `backend/src/send-words.ts`): pick **one** set among the user's sets (`sets ∪ savedSets`) that still have unlearned words, then up to `wordsPerBatch` random unlearned words from that set only (fewer if the set has fewer left). Words from different sets are never mixed in one message. The set is chosen by **recency weight** (`setRecencyWeight`): `max(0.1, 0.5^(ageDays / 14))`, where age counts from when *this user* added the set (`addedAt`, see data model). So a set added today is ~2x as likely as a 2-week-old one and ~10x as likely as one older than ~2 months; set size doesn't matter. Tunables: `RECENCY_HALF_LIFE_DAYS`, `MIN_SET_WEIGHT` (in both copies).
+- **First batch after adding** (bot `/add`, backend `POST /api/scrape`): the scrape functions return the DB `setId` (set) / `addedSetIds` (folder), which are passed as `preferredSetIds` to `sendBatch` / `sendWordBatch`, so the first message comes from the just-added set (for a folder, a random one of its newly added sets). Falls back to all sets if those have no unlearned words.
 - **"Mark as learned" buttons** use callback data `learn:<wordId>`, handled in `src/bot.ts` (`callback_query:data`). Messages sent by the backend use the same format, so the bot process handles their callbacks too.
 
 ## Duplicated logic — change both sides
@@ -46,14 +48,16 @@ The bot and the backend each have their own copy of the same business logic (the
 |---|---|---|
 | Quizlet set/folder scraping + DB upsert | `services/quizlet.service.ts` (`QuizletSyncService` class) | `quizlet.ts` (`scrapeSet`, `scrapeFolder` functions) |
 | BrightData fetch | `services/scraper.service.ts` | `scraper.ts` |
-| Sending a word batch | `NotificationService.sendBatch` (grammY) | `send-words.ts` (raw Bot API `fetch`) — sent right after a successful scrape |
+| Sending a word batch + `pickWordsFromRandomSet` | `NotificationService.sendBatch` (grammY) | `send-words.ts` (raw Bot API `fetch`) — sent right after a successful scrape |
+| Merging `sets` + `savedSets` with `addedAt` (`mergeUserSets`) | `services/user-sets.ts` | `user-sets.ts` |
 | Prisma client | `services/prisma.service.ts` | `prisma.ts` |
 
-When fixing scraping, learned-word filtering, set/savedSets de-duplication, or message format, apply the change in both places or they will drift.
+When fixing scraping, learned-word filtering, set/savedSets de-duplication, batch selection, or message format, apply the change in both places or they will drift.
 
 ## Data model notes (`prisma/schema.prisma`)
 
-- A `Set` has one creator (`User.sets`, relation `SetCreator`) and many savers (`User.savedSets`, m2m `UserSavedSets`). A user's study pool is `sets ∪ savedSets`, de-duplicated by set id. `quizletId` is globally unique, so adding an already-known set should connect it to `savedSets` rather than fail on the unique constraint.
+- A `Set` has one creator (`User.sets`, relation `SetCreator`) and many savers via the explicit join model `SavedSet` (`userId`, `setId`, `addedAt`; `User.savedSets` / `Set.savedBy` are `SavedSet[]`, so include the set as `savedSets: { include: { set: ... } }`). A user's study pool is `sets ∪ savedSets`, de-duplicated by set id — always build it with `mergeUserSets`, which also attaches `addedAt` (`SavedSet.addedAt`, or `Set.createdAt` for own sets; the latest wins). `quizletId` is globally unique, so adding an already-known set should create a `SavedSet` row rather than fail on the unique constraint.
+- Write `SavedSet` with `prisma.savedSet.upsert({ where: { userId_setId }, update: {}, create })` (empty `update` keeps the original `addedAt` on re-scrape) or `savedBy: { create: { userId } }` on a set the user hasn't saved yet. Rows migrated from the old implicit `_UserSavedSets` table got `addedAt = Set.createdAt` (real add dates weren't stored).
 - Learned state is per user in `WordReview` (`@@unique([userId, wordId])`); a word with no review row counts as unlearned. `Word` is unique on `[setId, term]`.
 
 ## Conventions (from `.cursorrules`)

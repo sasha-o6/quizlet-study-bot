@@ -2,6 +2,7 @@ import { Bot, session, Context } from 'grammy';
 import { prisma } from './services/prisma.service';
 import { quizletService } from './services/quizlet.service';
 import { notificationService } from './services/notification.service';
+import { mergeUserSets } from './services/user-sets';
 
 // Basic error handling for bot
 const botToken = process.env.BOT_TOKEN;
@@ -87,17 +88,17 @@ bot.command('add', async (ctx) => {
         }
       };
 
-      // Helper: re-fetch user with sets and send a word batch
-      const sendFirstBatch = async () => {
+      // Helper: re-fetch user with sets and send a word batch from the just-added set(s)
+      const sendFirstBatch = async (addedSetIds?: number[]) => {
         const freshUser = await prisma.user.findUnique({
           where: { telegramId: BigInt(userId) },
           include: {
             sets: { include: { words: true } },
-            savedSets: { include: { words: true } }
+            savedSets: { include: { set: { include: { words: true } } } }
           }
         });
         if (freshUser) {
-          await notificationService.sendBatch(freshUser);
+          await notificationService.sendBatch(freshUser, addedSetIds);
         }
       };
 
@@ -113,7 +114,7 @@ bot.command('add', async (ctx) => {
 
           // Send first word batch if any new words were added
           if (result.totalWords && result.totalWords > 0) {
-            await sendFirstBatch();
+            await sendFirstBatch(result.addedSetIds);
           }
         } else {
           await progressCallback(`❌ Failed to sync folder: ${result.error}`);
@@ -129,7 +130,7 @@ bot.command('add', async (ctx) => {
 
           // Send first word batch if new words were actually added (not "Already exists")
           if (result.count && result.count > 0 && !message) {
-            await sendFirstBatch();
+            await sendFirstBatch('setId' in result && result.setId ? [result.setId] : undefined);
           }
         } else {
           const errorMsg = 'error' in result ? result.error : "Unknown error";
@@ -151,16 +152,13 @@ bot.command('progress', async (ctx) => {
     where: { telegramId: BigInt(userId) },
     include: {
       sets: { include: { _count: { select: { words: true } } } },
-      savedSets: { include: { _count: { select: { words: true } } } }
+      savedSets: { include: { set: { include: { _count: { select: { words: true } } } } } }
     }
   });
 
   if (!user) return ctx.reply('Not registered.');
 
-  const allUserSets = [...user.sets, ...user.savedSets];
-  const uniqueSetsMap = new Map();
-  allUserSets.forEach((s: { id: number }) => uniqueSetsMap.set(s.id, s));
-  const userSets = Array.from(uniqueSetsMap.values());
+  const userSets = mergeUserSets(user.sets, user.savedSets);
 
   const totalWords = userSets.reduce((acc: number, s: any) => acc + s._count.words, 0);
   const totalSets = userSets.length;
@@ -315,7 +313,7 @@ bot.command('study', async (ctx) => {
     where: { telegramId: BigInt(userId) },
     include: {
       sets: { include: { words: true } },
-      savedSets: { include: { words: true } }
+      savedSets: { include: { set: { include: { words: true } } } }
     }
   });
 

@@ -26,7 +26,7 @@ model User {
 
   folders     Folder[]
   sets        Set[]      @relation("SetCreator")
-  savedSets   Set[]      @relation("UserSavedSets")
+  savedSets   SavedSet[]
   reviews     WordReview[]
 }
 
@@ -51,10 +51,22 @@ model Set {
   folder    Folder?  @relation(fields: [folderId], references: [id])
   userId    Int
   user      User     @relation("SetCreator", fields: [userId], references: [id])
-  savedBy   User[]   @relation("UserSavedSets")
+  savedBy   SavedSet[]
   words     Word[]
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+/// A user's saved set, with the moment this user added it (used to favor recently added sets in word batches)
+model SavedSet {
+  userId  Int
+  setId   Int
+  addedAt DateTime @default(now())
+  user    User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  set     Set      @relation(fields: [setId], references: [id], onDelete: Cascade)
+
+  @@id([userId, setId])
+  @@index([setId])
 }
 
 model Word {
