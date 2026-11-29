@@ -12,6 +12,8 @@ interface IScrapeSuccess {
     count: number
     title: string
     message?: string
+    /** DB id of the set (absent only on unexpected paths) */
+    setId?: number
 }
 
 interface IScrapeError {
@@ -37,23 +39,23 @@ export async function scrapeSet(url: string, userId: number): Promise<TScrapeRes
                 OR: [{ quizletId: setId }, { quizletId: url }],
             },
             include: {
-                savedBy: { select: { id: true } },
+                savedBy: { where: { userId }, select: { userId: true } },
                 _count: { select: { words: true } },
             },
         })
 
         if (existingSet) {
-            const isAlreadySaved = existingSet.userId === userId || existingSet.savedBy.some((u: { id: number }) => u.id === userId)
+            const isAlreadySaved = existingSet.userId === userId || existingSet.savedBy.length > 0
 
             if (!isAlreadySaved) {
                 await prisma.set.update({
                     where: { id: existingSet.id },
-                    data: { savedBy: { connect: { id: userId } } },
+                    data: { savedBy: { create: { userId } } },
                 })
-                return { success: true, count: existingSet._count.words, title: existingSet.title }
+                return { success: true, count: existingSet._count.words, title: existingSet.title, setId: existingSet.id }
             }
 
-            return { success: true, count: 0, title: existingSet.title, message: 'Already exists' }
+            return { success: true, count: 0, title: existingSet.title, message: 'Already exists', setId: existingSet.id }
         }
     }
 
@@ -174,19 +176,24 @@ export async function scrapeSet(url: string, userId: number): Promise<TScrapeRes
             update: {
                 title,
                 updatedAt: new Date(),
-                savedBy: { connect: { id: userId } },
             },
             create: {
                 quizletId: setId || url,
                 title,
                 url,
                 userId,
-                savedBy: { connect: { id: userId } },
             },
         })
 
         const set = await prisma.set.findUnique({ where: { quizletId: setId || url } })
         if (!set) throw new Error('Set not found after upsert')
+
+        // Link the set to the user; keep the original addedAt if already linked
+        await prisma.savedSet.upsert({
+            where: { userId_setId: { userId, setId: set.id } },
+            update: {},
+            create: { userId, setId: set.id },
+        })
 
         let wordsAdded = 0
         for (const word of terms) {
@@ -198,7 +205,7 @@ export async function scrapeSet(url: string, userId: number): Promise<TScrapeRes
             wordsAdded++
         }
 
-        return { success: true, count: wordsAdded, title }
+        return { success: true, count: wordsAdded, title, setId: set.id }
     } catch (error: any) {
         console.error('[Quizlet API] Error:', error)
         return { success: false, error: `Failed to scrape set: ${error.message}` }
@@ -210,7 +217,7 @@ function wait(min: number, max: number) {
     return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-export async function scrapeFolder(url: string, userId: number, onProgress?: (msg: string) => Promise<void>): Promise<TScrapeResult & { setsCount?: number, totalWords?: number, failedCount?: number }> {
+export async function scrapeFolder(url: string, userId: number, onProgress?: (msg: string) => Promise<void>): Promise<TScrapeResult & { setsCount?: number, totalWords?: number, failedCount?: number, addedSetIds?: number[] }> {
     console.log(`[Quizlet API] Scraping folder: ${url}`)
     if (onProgress) await onProgress(`🔍 Fetching folder information...`)
 
@@ -268,6 +275,7 @@ export async function scrapeFolder(url: string, userId: number, onProgress?: (ms
         let totalWords = 0
         let setsScraped = 0
         let failedCount = 0
+        const addedSetIds: number[] = []
 
         for (let i = 0; i < setUrls.length; i++) {
             const setUrl = setUrls[i] as string
@@ -284,6 +292,7 @@ export async function scrapeFolder(url: string, userId: number, onProgress?: (ms
                 if (result.count) {
                     totalWords += result.count
                     setsScraped++
+                    if (result.setId) addedSetIds.push(result.setId)
                 }
             } else {
                 failedCount++
@@ -295,7 +304,7 @@ export async function scrapeFolder(url: string, userId: number, onProgress?: (ms
             await onProgress(`✅ **Folder Sync Complete!**\nAdded ${setsScraped} sets with ${totalWords} total words.`)
         }
 
-        return { success: true, count: totalWords, setsCount: setsScraped, totalWords, failedCount, title: folderName }
+        return { success: true, count: totalWords, setsCount: setsScraped, totalWords, failedCount, addedSetIds, title: folderName }
     } catch (error: any) {
         console.error('[Quizlet API] Folder Error:', error)
         return { success: false, error: `Failed to scrape folder: ${error.message}` }

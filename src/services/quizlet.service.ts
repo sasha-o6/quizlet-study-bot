@@ -120,6 +120,7 @@ export class QuizletSyncService {
             let totalWords = 0;
             let setsScraped = 0;
             let failedCount = 0;
+            const addedSetIds: number[] = [];
 
             for (let i = 0; i < setUrls.length; i++) {
                 const setUrl = setUrls[i];
@@ -143,6 +144,7 @@ export class QuizletSyncService {
                     if (result.count) {
                         totalWords += result.count;
                         setsScraped++;
+                        if ('setId' in result && result.setId) addedSetIds.push(result.setId);
                     }
                 } else {
                     failedCount++;
@@ -153,7 +155,7 @@ export class QuizletSyncService {
                 await this.wait(1000, 3000);
             }
 
-            return { success: true, setsCount: setsScraped, totalWords, failedCount };
+            return { success: true, setsCount: setsScraped, totalWords, failedCount, addedSetIds };
 
         } catch (error: any) {
             console.error('Error scraping folder:', error);
@@ -176,7 +178,7 @@ export class QuizletSyncService {
                     ]
                 },
                 include: {
-                    savedBy: { select: { id: true } },
+                    savedBy: { where: { userId }, select: { userId: true } },
                     _count: { select: { words: true } }
                 }
             });
@@ -184,10 +186,10 @@ export class QuizletSyncService {
             if (existingSet) {
                 console.log(`[Quizlet] Set ${setId} already exists in DB.`);
 
-                const isAlreadySavedByThisUser = existingSet.userId === userId || existingSet.savedBy.some((u: any) => u.id === userId);
+                const isAlreadySavedByThisUser = existingSet.userId === userId || existingSet.savedBy.length > 0;
 
                 if (!isAlreadySavedByThisUser) {
-                    const updateData: any = { savedBy: { connect: { id: userId } } };
+                    const updateData: any = { savedBy: { create: { userId } } };
                     if (folderId && !existingSet.folderId) {
                         updateData.folderId = folderId;
                     }
@@ -195,7 +197,7 @@ export class QuizletSyncService {
                         where: { id: existingSet.id },
                         data: updateData
                     });
-                    return { success: true, count: existingSet._count.words, title: existingSet.title };
+                    return { success: true, count: existingSet._count.words, title: existingSet.title, setId: existingSet.id };
                 } else {
                     return { success: true, count: 0, title: existingSet.title, message: 'Already exists' };
                 }
@@ -343,22 +345,27 @@ export class QuizletSyncService {
                     update: {
                         title,
                         updatedAt: new Date(),
-                        folderId: folderId ?? undefined,
-                        savedBy: { connect: { id: userId } }
+                        folderId: folderId ?? undefined
                     },
                     create: {
                         quizletId: setId || url,
                         title,
                         url,
                         userId,
-                        folderId,
-                        savedBy: { connect: { id: userId } }
+                        folderId
                     }
                 });
 
                 // Retrieve Set ID for words
                 const set = await prisma.set.findUnique({ where: { quizletId: setId || url } });
                 if (!set) throw new Error("Set not found after upsert");
+
+                // Link the set to the user; keep the original addedAt if already linked
+                await prisma.savedSet.upsert({
+                    where: { userId_setId: { userId, setId: set.id } },
+                    update: {},
+                    create: { userId, setId: set.id }
+                });
 
                 let wordsAdded = 0;
                 const totalTerms = terms.length;
@@ -391,7 +398,7 @@ export class QuizletSyncService {
                     await onProgress(`📘 **${title}**\n${totalTerms} / ${totalTerms}\n${bar}\n✅ Set Saved!\n\nAdded/Updated: ${wordsAdded}\nTotal Words: ${totalTerms}`);
                 }
 
-                return { success: true, count: terms.length, title };
+                return { success: true, count: terms.length, title, setId: set.id };
             }
 
             return { success: false, error: 'No words found.' };

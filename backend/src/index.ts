@@ -5,6 +5,7 @@ import { prisma } from './prisma'
 import { validateInitData, getTelegramUserId } from './telegram-auth'
 import { scrapeSet, scrapeFolder } from './quizlet'
 import { sendWordBatch } from './send-words'
+import { mergeUserSets } from './user-sets'
 
 type TVariables = {
   telegramId: bigint
@@ -69,16 +70,13 @@ app.get('/api/user', async (c) => {
       where: { telegramId },
       include: {
         sets: { include: { _count: { select: { words: true } } } },
-        savedSets: { include: { _count: { select: { words: true } } } },
+        savedSets: { include: { set: { include: { _count: { select: { words: true } } } } } },
       },
     })
 
     if (!user) return c.json({ error: 'User not found' }, 404)
 
-    const allUserSets = [...user.sets, ...user.savedSets]
-    const uniqueSetsMap = new Map()
-    allUserSets.forEach((s) => uniqueSetsMap.set(s.id, s))
-    const userSets = Array.from(uniqueSetsMap.values())
+    const userSets = mergeUserSets(user.sets, user.savedSets)
 
     const totalWords = userSets.reduce((acc: number, s: any) => acc + s._count.words, 0)
     const learnedWords = await prisma.wordReview.count({
@@ -153,10 +151,14 @@ app.get('/api/sets/words', async (c) => {
         },
         savedSets: {
           include: {
-            words: {
+            set: {
               include: {
-                reviews: {
-                  where: { userId: dbUserId }
+                words: {
+                  include: {
+                    reviews: {
+                      where: { userId: dbUserId }
+                    }
+                  }
                 }
               }
             }
@@ -167,10 +169,7 @@ app.get('/api/sets/words', async (c) => {
 
     if (!user) return c.json({ error: 'User not found' }, 404)
 
-    const allUserSets = [...user.sets, ...user.savedSets]
-    const uniqueSetsMap = new Map()
-    allUserSets.forEach((s) => uniqueSetsMap.set(s.id, s))
-    const userSets = Array.from(uniqueSetsMap.values())
+    const userSets = mergeUserSets(user.sets, user.savedSets)
 
     const result = userSets.map(set => ({
       id: set.id,
@@ -180,7 +179,7 @@ app.get('/api/sets/words', async (c) => {
         id: w.id,
         term: w.term,
         definition: w.definition,
-        isLearned: w.reviews.length > 0 ? w.reviews[0].isLearned : false
+        isLearned: w.reviews[0]?.isLearned ?? false
       }))
     }))
 
@@ -251,7 +250,7 @@ app.post('/api/scrape', async (c) => {
 
         // Send first word batch after successful folder add
         if (result.success && result.totalWords && result.totalWords > 0) {
-          sendWordBatch(dbUserId).catch((e) => console.error('[scrape] sendWordBatch error:', e))
+          sendWordBatch(dbUserId, result.addedSetIds).catch((e) => console.error('[scrape] sendWordBatch error:', e))
         }
       } catch (error: any) {
         await stream.write(`[ERROR] ${error.message || 'Scraping failed'}\n\n`)
@@ -264,7 +263,7 @@ app.post('/api/scrape', async (c) => {
 
     // Send first word batch after successful set add (not "Already exists")
     if (result.success && result.count > 0 && !('message' in result && result.message)) {
-      sendWordBatch(dbUserId).catch((e) => console.error('[scrape] sendWordBatch error:', e))
+      sendWordBatch(dbUserId, result.setId ? [result.setId] : undefined).catch((e) => console.error('[scrape] sendWordBatch error:', e))
     }
 
     return c.json(result)
